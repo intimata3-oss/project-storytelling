@@ -1,0 +1,898 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+
+// --- KONFIGURASI API GEMINI ---
+// Kunci API akan diisi otomatis oleh environment eksekusi.
+const apiKey = ""; 
+
+// Fungsi utilitas untuk memanggil Gemini Text (dengan dukungan skema JSON)
+async function callGeminiText(prompt, systemInstruction = "", jsonSchema = null) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+  
+  const payload = {
+    contents: [{ parts: [{ text: prompt }] }],
+    systemInstruction: { parts: [{ text: systemInstruction }] },
+  };
+
+  if (jsonSchema) {
+    payload.generationConfig = {
+      responseMimeType: "application/json",
+      responseSchema: jsonSchema
+    };
+  }
+
+  // Mekanisme Exponential Backoff untuk mengatasi Rate Limit
+  const maxRetries = 5;
+  const baseDelay = 1000;
+
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (!response.ok) {
+        if (response.status === 429) throw new Error('RATE_LIMIT');
+        const err = await response.json();
+        throw new Error(err.error?.message || 'Gagal memanggil API Gemini');
+      }
+
+      const data = await response.json();
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (jsonSchema) {
+        try {
+          return JSON.parse(text);
+        } catch (e) {
+          throw new Error("Gagal mengurai respons JSON dari AI.");
+        }
+      }
+      return text;
+    } catch (error) {
+      if (error.message === 'RATE_LIMIT' && i < maxRetries - 1) {
+        await new Promise(res => setTimeout(res, baseDelay * Math.pow(2, i)));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+// Fungsi utilitas untuk memanggil Imagen (Pembuat Gambar)
+async function callGeminiImage(prompt) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key=${apiKey}`;
+  const payload = {
+    instances: { prompt: prompt },
+    parameters: { sampleCount: 1 }
+  };
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (!response.ok) {
+    const err = await response.json();
+    throw new Error(err.error?.message || 'Gagal memanggil API Imagen');
+  }
+
+  const data = await response.json();
+  if (data.predictions && data.predictions[0] && data.predictions[0].bytesBase64Encoded) {
+    return `data:image/png;base64,${data.predictions[0].bytesBase64Encoded}`;
+  }
+  throw new Error("Gambar gagal dihasilkan.");
+}
+
+// --- UTILS PENYIMPANAN HISTORY (IndexedDB) ---
+// Menggantikan localStorage untuk mengatasi batas kuota 5MB.
+// Ini memastikan seluruh history cerita & gambar aman dan tidak menyebabkan crash.
+const StorageHelper = {
+  async init() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('AIStoryStudioDB', 1);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains('app_data')) {
+          db.createObjectStore('app_data');
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  },
+  async saveProjects(projects) {
+    const db = await this.init();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('app_data', 'readwrite');
+      tx.objectStore('app_data').put(projects, 'projects_history');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  },
+  async loadProjects() {
+    const db = await this.init();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('app_data', 'readonly');
+      const req = tx.objectStore('app_data').get('projects_history');
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+};
+
+// --- KOMPONEN IKON ---
+const Icons = {
+  Plus: () => <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" /></svg>,
+  Trash: () => <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>,
+  Book: () => <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" /></svg>,
+  Menu: () => <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h16" /></svg>,
+  Sparkles: () => <svg className="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z" /></svg>,
+  Settings: () => <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>,
+  Refresh: () => <svg className="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>,
+  Image: () => <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>,
+  Youtube: () => <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>,
+  Loader: () => <svg className="animate-spin w-5 h-5" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>,
+  Copy: () => <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
+};
+
+// --- KOMPONEN UI GLOBAL ---
+const Toast = ({ message, type = 'info', onClose }) => {
+  useEffect(() => {
+    const timer = setTimeout(onClose, 5000);
+    return () => clearTimeout(timer);
+  }, [onClose]);
+
+  const bg = type === 'error' ? 'bg-red-900 border-red-500' : type === 'success' ? 'bg-green-900 border-green-500' : 'bg-blue-900 border-blue-500';
+  
+  return (
+    <div className={`fixed bottom-4 right-4 z-50 p-4 rounded-lg border shadow-lg text-white flex items-center gap-3 ${bg} animate-fade-in-up`}>
+      <span className="text-sm font-medium">{message}</span>
+      <button onClick={onClose} className="text-white/70 hover:text-white">&times;</button>
+    </div>
+  );
+};
+
+// --- KOMPONEN UTAMA ---
+export default function App() {
+  const [projects, setProjects] = useState([]);
+  const [activeProjectId, setActiveProjectId] = useState(null);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [toast, setToast] = useState(null);
+
+  // Load from IndexedDB (Metode Penyimpanan History Baru)
+  useEffect(() => {
+    const loadHistoryData = async () => {
+      try {
+        const savedHistory = await StorageHelper.loadProjects();
+        if (savedHistory && savedHistory.length > 0) {
+          setProjects(savedHistory);
+        } else {
+          // Fallback & Migrasi otomatis dari localStorage lama jika ada
+          const oldSaved = localStorage.getItem('ai_story_projects');
+          if (oldSaved) {
+            const parsed = JSON.parse(oldSaved);
+            setProjects(parsed);
+            await StorageHelper.saveProjects(parsed); 
+          }
+        }
+        
+        const active = localStorage.getItem('ai_story_active_id');
+        if (active) setActiveProjectId(active);
+      } catch (e) {
+        console.error("Gagal memuat history data", e);
+      }
+    };
+    loadHistoryData();
+  }, []);
+
+  // Save to IndexedDB (Metode Penyimpanan History Baru)
+  useEffect(() => {
+    // Simpan history project ke IndexedDB secara asinkron agar UI tidak lag
+    StorageHelper.saveProjects(projects).catch(e => console.error("Gagal menyimpan history", e));
+    
+    // ID project aktif tetap di localStorage karena ukurannya sangat kecil
+    if (activeProjectId) {
+      localStorage.setItem('ai_story_active_id', activeProjectId);
+    } else {
+      localStorage.removeItem('ai_story_active_id');
+    }
+  }, [projects, activeProjectId]);
+
+  const showToast = (message, type = 'info') => setToast({ message, type });
+
+  const handleCreateProject = () => {
+    const newProject = {
+      id: `proj_${Date.now()}`,
+      title: 'Proyek Cerita Baru',
+      themeSeed: '',
+      genre: 'Fantasi',
+      chapterCount: 5,
+      pointOfView: 'Ketiga (Serba Tahu)',
+      storyPacing: 'Cepat',
+      storyFlow: 'Maju (Progresif)',
+      endingType: 'Happy Ending',
+      sinopsisCerita: '',
+      alurCerita: { opening: '', risingConflict: '', climax: '', resolution: '' },
+      chapters: [],
+      youtubeSEO: null,
+      posterImageUrl: '',
+      createdAt: new Date().toISOString()
+    };
+    setProjects(prev => [newProject, ...prev]);
+    setActiveProjectId(newProject.id);
+  };
+
+  const handleDeleteProject = (e, id) => {
+    e.stopPropagation();
+    if (confirm('Hapus proyek ini secara permanen?')) {
+      setProjects(prev => prev.filter(p => p.id !== id));
+      if (activeProjectId === id) setActiveProjectId(null);
+    }
+  };
+
+  const handleUpdateProject = (updatedProject) => {
+    setProjects(prev => prev.map(p => p.id === updatedProject.id ? updatedProject : p));
+  };
+
+  const activeProject = projects.find(p => p.id === activeProjectId);
+
+  return (
+    <div className="flex h-screen bg-gray-950 text-gray-200 font-sans overflow-hidden selection:bg-indigo-500/30">
+      
+      {/* SIDEBAR */}
+      <aside className={`bg-gray-900 border-r border-gray-800 flex flex-col transition-all duration-300 ${isSidebarOpen ? 'w-72' : 'w-0 -translate-x-full lg:w-20 lg:translate-x-0'}`}>
+        <div className="p-4 border-b border-gray-800 flex items-center justify-between h-16 shrink-0">
+          {isSidebarOpen && <h1 className="font-bold text-xl bg-gradient-to-r from-indigo-400 to-purple-400 bg-clip-text text-transparent truncate">AI Story Studio</h1>}
+          <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2 hover:bg-gray-800 rounded-md text-gray-400">
+            <Icons.Menu />
+          </button>
+        </div>
+        
+        <div className="flex-1 overflow-y-auto p-3 space-y-2">
+          {isSidebarOpen ? (
+            <button onClick={handleCreateProject} className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium transition-colors mb-4">
+              <Icons.Plus /> <span>Proyek Baru</span>
+            </button>
+          ) : (
+            <button onClick={handleCreateProject} className="w-full flex items-center justify-center p-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors mb-4 hidden lg:flex" title="Proyek Baru">
+              <Icons.Plus />
+            </button>
+          )}
+
+          {projects.map(p => (
+            <div 
+              key={p.id} 
+              onClick={() => setActiveProjectId(p.id)}
+              className={`group flex items-center justify-between p-3 rounded-lg cursor-pointer transition-all ${activeProjectId === p.id ? 'bg-gray-800 border border-gray-700 shadow-sm' : 'hover:bg-gray-800/50 border border-transparent'}`}
+            >
+              {isSidebarOpen ? (
+                <>
+                  <div className="flex items-center gap-3 overflow-hidden">
+                    <div className={`p-1.5 rounded-md ${activeProjectId === p.id ? 'bg-indigo-500/20 text-indigo-400' : 'bg-gray-800 text-gray-500'}`}>
+                      <Icons.Book />
+                    </div>
+                    <div className="truncate">
+                      <p className={`text-sm font-medium truncate ${activeProjectId === p.id ? 'text-white' : 'text-gray-300'}`}>{p.title}</p>
+                      <p className="text-xs text-gray-500 truncate">{new Date(p.createdAt).toLocaleDateString('id-ID')}</p>
+                    </div>
+                  </div>
+                  <button onClick={(e) => handleDeleteProject(e, p.id)} className="opacity-0 group-hover:opacity-100 p-1.5 text-red-400 hover:bg-red-400/10 rounded transition-all">
+                    <Icons.Trash />
+                  </button>
+                </>
+              ) : (
+                <div className="hidden lg:flex w-full justify-center text-gray-500 group-hover:text-white" title={p.title}>
+                  <Icons.Book />
+                </div>
+              )}
+            </div>
+          ))}
+          {projects.length === 0 && isSidebarOpen && (
+             <div className="text-center p-4 text-sm text-gray-500">Belum ada proyek.</div>
+          )}
+        </div>
+      </aside>
+
+      {/* MAIN WORKSPACE */}
+      <main className="flex-1 flex flex-col h-full bg-[#0a0a0a] relative overflow-hidden">
+        {activeProject ? (
+          <Workspace 
+            project={activeProject} 
+            updateProject={handleUpdateProject} 
+            showToast={showToast}
+          />
+        ) : (
+          <div className="flex-1 flex flex-col items-center justify-center text-center p-8">
+            <div className="w-24 h-24 bg-gray-900 rounded-full flex items-center justify-center mb-6 border border-gray-800 shadow-2xl">
+              <Icons.Sparkles className="w-10 h-10 text-indigo-500" />
+            </div>
+            <h2 className="text-2xl font-bold text-white mb-2">Selamat Datang di AI Story Studio</h2>
+            <p className="text-gray-400 max-w-md mb-8">Pilih proyek di sidebar atau buat proyek baru untuk mulai menghasilkan cerita, poster, dan metadata SEO secara otomatis dengan AI.</p>
+            <button onClick={handleCreateProject} className="flex items-center gap-2 px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium transition-colors shadow-lg shadow-indigo-900/20">
+              <Icons.Plus /> Mulai Proyek Pertama
+            </button>
+          </div>
+        )}
+      </main>
+
+      {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
+    </div>
+  );
+}
+
+// --- WORKSPACE COMPONENT ---
+function Workspace({ project, updateProject, showToast }) {
+  const [activeTab, setActiveTab] = useState('pengaturan');
+  const [isGenerating, setIsGenerating] = useState(false);
+
+  const handleCopyText = (text) => {
+    if (!text) return;
+    const textArea = document.createElement("textarea");
+    textArea.value = text;
+    document.body.appendChild(textArea);
+    textArea.select();
+    try {
+      document.execCommand('copy');
+      showToast("Teks berhasil disalin!", "success");
+    } catch (err) {
+      showToast("Gagal menyalin teks.", "error");
+    }
+    document.body.removeChild(textArea);
+  };
+
+  const tabs = [
+    { id: 'pengaturan', label: 'Pengaturan & Draft', icon: Icons.Settings },
+    { id: 'blueprint', label: 'Blueprint Cerita', icon: Icons.Book },
+    { id: 'chapters', label: 'Bab Cerita', icon: Icons.Menu },
+    { id: 'assets', label: 'Aset Visual & SEO', icon: Icons.Image },
+  ];
+
+  // AI Pipeline Actions
+  const generateBlueprint = async () => {
+    if (!project.themeSeed) return showToast("Masukkan ide/tema dasar cerita terlebih dahulu di tab Pengaturan.", "error");
+    setIsGenerating('blueprint');
+    try {
+      const schema = {
+        type: "OBJECT",
+        properties: {
+          sinopsisCerita: { type: "STRING", description: "Sinopsis menarik sepanjang 2 paragraf." },
+          alurCerita: {
+            type: "OBJECT",
+            properties: {
+              opening: { type: "STRING", description: "Pembukaan cerita." },
+              risingConflict: { type: "STRING", description: "Konflik yang mulai memanas." },
+              climax: { type: "STRING", description: "Puncak ketegangan." },
+              resolution: { type: "STRING", description: "Penyelesaian masalah." }
+            }
+          }
+        },
+        required: ["sinopsisCerita", "alurCerita"]
+      };
+
+      const prompt = `Buatkan kerangka cerita detail berbahasa Indonesia berdasarkan kriteria berikut:
+        Judul Proyek: ${project.title}
+        Ide/Tema Dasar: ${project.themeSeed}
+        Genre: ${project.genre}
+        Target Jumlah Bab: ${project.chapterCount}
+        Pace/Kecepatan Alur: ${project.storyPacing}
+        Tipe Alur Cerita: ${project.storyFlow || 'Maju (Progresif)'}
+        Jenis Ending: ${project.endingType || 'Happy Ending'}
+        Sudut Pandang: ${project.pointOfView}
+        
+        TIPS ENDING PENTING: Selesaikan konflik utama, jaga konsistensi logika (hindari deus ex machina), fokus pada emosional, dan gunakan deskripsi visual/suasana di akhir cerita.`;
+
+      const sysInstruction = "Kamu adalah penulis novel profesional yang ahli menyusun kerangka cerita yang kohesif, dramatis, dan memikat.";
+      
+      const result = await callGeminiText(prompt, sysInstruction, schema);
+      updateProject({ ...project, ...result });
+      showToast("Blueprint cerita berhasil dibuat!", "success");
+      setActiveTab('blueprint');
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const generateNextChapter = async () => {
+    if (!project.sinopsisCerita) return showToast("Buat Blueprint terlebih dahulu!", "error");
+    if (project.chapters.length >= project.chapterCount) return showToast("Semua bab sudah selesai ditulis!", "info");
+    
+    setIsGenerating('chapter');
+    const chapterNumber = project.chapters.length + 1;
+    
+    try {
+      // Get brief context from previous chapter if exists
+      const prevContext = project.chapters.length > 0 
+        ? `Ringkasan Bab ${chapterNumber - 1}: ${project.chapters[project.chapters.length - 1].summary}` 
+        : "Ini adalah bab pertama.";
+
+      const prompt = `Tulis Bab ${chapterNumber} dari total ${project.chapterCount} bab.
+        
+        KONTEKS CERITA:
+        Judul: ${project.title}
+        Sinopsis: ${project.sinopsisCerita}
+        Alur: ${JSON.stringify(project.alurCerita)}
+        Sudut Pandang: ${project.pointOfView}
+        
+        KONDISI SAAT INI:
+        ${prevContext}
+        
+        INSTRUKSI KHUSUS BAB INI:
+        Tulis secara detail, deskriptif, dan tunjukkan aksi karakter (show, don't tell). Jangan tulis penutup jika ini bukan bab terakhir. Tulis menggunakan bahasa Indonesia yang baik dan gaya sastra populer.`;
+
+      const sysInstruction = "Kamu adalah penulis bayangan (ghostwriter) ahli. Fokus hanya menulis isi bab yang diminta. Jangan tambahkan penjelasan meta.";
+      
+      const content = await callGeminiText(prompt, sysInstruction);
+
+      // Summarize for context chain
+      const summaryPrompt = `Buat ringkasan 2 kalimat untuk bab cerita berikut:\n\n${content}`;
+      const summary = await callGeminiText(summaryPrompt);
+
+      const newChapter = { id: `ch_${Date.now()}`, content, summary };
+      updateProject({ ...project, chapters: [...project.chapters, newChapter] });
+      
+      showToast(`Bab ${chapterNumber} berhasil ditulis!`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const generatePoster = async () => {
+    if (!project.sinopsisCerita) return showToast("Buat Blueprint terlebih dahulu!", "error");
+    setIsGenerating('poster');
+    try {
+      const prompt = `A cinematic, highly detailed movie poster without any text or typography. Genre: ${project.genre}. Concept based on: ${project.themeSeed}. Synopsis context: ${project.sinopsisCerita.substring(0, 300)}. Masterpiece, 8k resolution, trending on artstation, dramatic lighting.`;
+      const imageUrl = await callGeminiImage(prompt);
+      updateProject({ ...project, posterImageUrl: imageUrl });
+      showToast("Poster berhasil dibuat!", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const generateSEO = async () => {
+    if (!project.sinopsisCerita) return showToast("Buat Blueprint terlebih dahulu!", "error");
+    setIsGenerating('seo');
+    try {
+       const schema = {
+        type: "OBJECT",
+        properties: {
+          judulVariasi: { type: "ARRAY", items: { type: "STRING" }, description: "3 variasi judul video YouTube yang sangat clickbait, emosional, dan menggunakan emoji." },
+          hookDeskripsi: { type: "STRING", description: "Dialog adegan langsung yang memuat konflik paling klimaks/menegangkan dari cerita untuk hook awal video." },
+          deskripsiLengkap: { type: "STRING", description: "Deskripsi lengkap video menceritakan sinopsis tanpa spoiler. Akhiri dengan paragraf DISCLAIMER bahwa cerita ini adalah fiksi." },
+          tags: { type: "STRING", description: "Daftar hashtag relevan (contoh: #DramaKeluarga #KisahNyata), gabung dengan spasi." },
+          keywords: { type: "STRING", description: "Daftar kata kunci pencarian, pisahkan dengan koma." },
+          saranThumbnail: { type: "ARRAY", items: { type: "STRING" }, description: "3 ide teks singkat (kapital) untuk ditaruh di dalam gambar thumbnail." },
+          saranPinnedComment: { type: "STRING", description: "Satu kalimat pertanyaan interaktif untuk memancing penonton berkomentar." }
+        },
+        required: ["judulVariasi", "hookDeskripsi", "deskripsiLengkap", "tags", "keywords", "saranThumbnail", "saranPinnedComment"]
+      };
+      const prompt = `Buatkan metadata SEO YouTube super lengkap dan menarik untuk cerita bergenre ${project.genre} berjudul "${project.title}".\nSinopsis: ${project.sinopsisCerita}\nJadikan nadanya dramatis seperti sinetron atau kisah viral. KHUSUS untuk Hook Deskripsi: Buatlah murni berupa kutipan DIALOG LANGSUNG (percakapan) dari adegan paling klimaks/plot twist untuk memancing penasaran penonton sebelum mereka menonton!`;
+      const result = await callGeminiText(prompt, "Kamu adalah pakar YouTube SEO dan Copywriter handal untuk konten hiburan/drama.", schema);
+      updateProject({ ...project, youtubeSEO: result });
+      showToast("Data SEO berhasil dibuat!", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleChange = (field, value) => {
+    updateProject({ ...project, [field]: value });
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* Header Project */}
+      <header className="px-6 py-4 border-b border-gray-800 bg-gray-900/50 backdrop-blur-md flex items-center justify-between shrink-0">
+        <div className="flex-1">
+          <input 
+            type="text" 
+            value={project.title} 
+            onChange={(e) => handleChange('title', e.target.value)}
+            className="bg-transparent text-2xl font-bold text-white focus:outline-none focus:ring-0 border-none p-0 w-full placeholder-gray-600"
+            placeholder="Ketik Judul Proyek..."
+          />
+        </div>
+        <div className="flex items-center gap-2">
+           <button onClick={generateBlueprint} disabled={isGenerating !== false} className="flex items-center gap-2 px-4 py-2 bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 rounded-md text-sm transition-colors disabled:opacity-50">
+             {isGenerating === 'blueprint' ? <Icons.Loader /> : <Icons.Sparkles />} AI Blueprint
+           </button>
+        </div>
+      </header>
+
+      {/* Navigation Tabs */}
+      <div className="flex px-6 border-b border-gray-800 bg-gray-900/30 overflow-x-auto shrink-0 hide-scrollbar">
+        {tabs.map(tab => {
+          const Icon = tab.icon;
+          const isActive = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={`flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${isActive ? 'border-indigo-500 text-indigo-400' : 'border-transparent text-gray-400 hover:text-gray-300 hover:border-gray-700'}`}
+            >
+              <Icon /> {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Tab Content Area */}
+      <div className="flex-1 overflow-y-auto p-6 scroll-smooth">
+        <div className="max-w-4xl mx-auto space-y-6">
+          
+          {/* TAB: PENGATURAN */}
+          {activeTab === 'pengaturan' && (
+            <div className="space-y-6 animate-fade-in-up">
+              <div className="bg-gray-900 p-6 rounded-xl border border-gray-800">
+                <h3 className="text-lg font-medium text-white mb-4">Ide Dasar Cerita</h3>
+                <textarea
+                  value={project.themeSeed}
+                  onChange={(e) => handleChange('themeSeed', e.target.value)}
+                  placeholder="Ceritakan secara singkat ide ceritamu (misal: Seorang detektif android yang mulai merasakan emosi saat menyelidiki kasus pembunuhan di kota cyberpunk...)"
+                  className="w-full h-32 bg-gray-950 border border-gray-800 rounded-lg p-4 text-gray-200 focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-all resize-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div className="bg-gray-900 p-6 rounded-xl border border-gray-800">
+                   <h3 className="text-sm font-medium text-gray-400 mb-3">Genre</h3>
+                   <select value={project.genre} onChange={(e) => handleChange('genre', e.target.value)} className="w-full bg-gray-950 border border-gray-800 rounded-lg p-3 text-gray-200 focus:ring-2 focus:ring-indigo-500">
+                     {['Fantasi', 'Fiksi Ilmiah', 'Romansa', 'Thriller/Misteri', 'Horor', 'Drama Realistis', 'Komedi'].map(g => <option key={g} value={g}>{g}</option>)}
+                   </select>
+                </div>
+                <div className="bg-gray-900 p-6 rounded-xl border border-gray-800">
+                   <h3 className="text-sm font-medium text-gray-400 mb-3">Sudut Pandang</h3>
+                   <select value={project.pointOfView} onChange={(e) => handleChange('pointOfView', e.target.value)} className="w-full bg-gray-950 border border-gray-800 rounded-lg p-3 text-gray-200 focus:ring-2 focus:ring-indigo-500">
+                     {['Pertama (Aku)', 'Kedua (Kamu)', 'Ketiga Terbatas (Dia)', 'Ketiga Serba Tahu'].map(g => <option key={g} value={g}>{g}</option>)}
+                   </select>
+                </div>
+                <div className="bg-gray-900 p-6 rounded-xl border border-gray-800">
+                   <h3 className="text-sm font-medium text-gray-400 mb-3">Target Jumlah Bab</h3>
+                   <input type="number" min="1" max="20" value={project.chapterCount} onChange={(e) => handleChange('chapterCount', parseInt(e.target.value))} className="w-full bg-gray-950 border border-gray-800 rounded-lg p-3 text-gray-200 focus:ring-2 focus:ring-indigo-500" />
+                </div>
+                <div className="bg-gray-900 p-6 rounded-xl border border-gray-800">
+                   <h3 className="text-sm font-medium text-gray-400 mb-3">Pacing (Laju Alur)</h3>
+                   <select value={project.storyPacing} onChange={(e) => handleChange('storyPacing', e.target.value)} className="w-full bg-gray-950 border border-gray-800 rounded-lg p-3 text-gray-200 focus:ring-2 focus:ring-indigo-500">
+                     {['Sangat Lambat (Deskriptif)', 'Sedang', 'Cepat (Penuh Aksi)'].map(g => <option key={g} value={g}>{g}</option>)}
+                   </select>
+                </div>
+                <div className="bg-gray-900 p-6 rounded-xl border border-gray-800">
+                   <h3 className="text-sm font-medium text-gray-400 mb-3">Alur Pembuatan Cerita</h3>
+                   <select value={project.storyFlow || 'Maju (Progresif)'} onChange={(e) => handleChange('storyFlow', e.target.value)} className="w-full bg-gray-950 border border-gray-800 rounded-lg p-3 text-gray-200 focus:ring-2 focus:ring-indigo-500 mb-3">
+                     <option value="Maju (Progresif)">Maju (Progresif)</option>
+                     <option value="Mundur (Regresif/Flashback)">Mundur (Regresif/Flashback)</option>
+                     <option value="Campuran (Flashback-Forward)">Campuran (Flashback-Forward)</option>
+                     <option value="Klimaks">Klimaks</option>
+                     <option value="Anti-klimaks">Anti-klimaks</option>
+                     <option value="Kronologis">Kronologis</option>
+                   </select>
+                   <p className="text-xs text-gray-500 leading-relaxed italic">
+                     {(!project.storyFlow || project.storyFlow === 'Maju (Progresif)') && 'Rangkaian peristiwa disusun berurutan secara kronologis, dimulai dari awal, tengah, hingga akhir.'}
+                     {project.storyFlow === 'Mundur (Regresif/Flashback)' && 'Cerita dimulai dari konflik utama atau penyelesaian, lalu menengok kembali peristiwa masa lalu.'}
+                     {project.storyFlow === 'Campuran (Flashback-Forward)' && 'Kombinasi alur maju dan mundur. Cerita mungkin dimulai di tengah, kembali ke masa lalu, lalu bergerak maju.'}
+                     {project.storyFlow === 'Klimaks' && 'Susunan cerita menanjak, dari situasi biasa menuju konflik yang semakin tegang.'}
+                     {project.storyFlow === 'Anti-klimaks' && 'Rangkaian peristiwa menurun, dari situasi tegang perlahan menjadi lebih santai dan selesai.'}
+                     {project.storyFlow === 'Kronologis' && 'Narasi berjalan lurus sesuai urutan waktu yang sebenarnya.'}
+                   </p>
+                </div>
+                <div className="bg-gray-900 p-6 rounded-xl border border-gray-800">
+                   <h3 className="text-sm font-medium text-gray-400 mb-3">Ending Cerita</h3>
+                   <select value={project.endingType || 'Happy Ending'} onChange={(e) => handleChange('endingType', e.target.value)} className="w-full bg-gray-950 border border-gray-800 rounded-lg p-3 text-gray-200 focus:ring-2 focus:ring-indigo-500 mb-3">
+                     <option value="Happy Ending">Happy Ending</option>
+                     <option value="Sad Ending">Sad Ending</option>
+                     <option value="Open Ending">Open Ending</option>
+                     <option value="Bittersweet Ending">Bittersweet Ending</option>
+                     <option value="Twist Ending">Twist Ending</option>
+                     <option value="Full Circle Ending">Full Circle Ending</option>
+                   </select>
+                   <p className="text-xs text-gray-500 leading-relaxed italic">
+                     {(!project.endingType || project.endingType === 'Happy Ending') && 'Karakter utama mendapatkan apa yang diinginkan, akhir yang bahagia.'}
+                     {project.endingType === 'Sad Ending' && 'Akhir menyedihkan, penuh kehilangan, atau kematian.'}
+                     {project.endingType === 'Open Ending' && 'Akhir menggantung, membiarkan pembaca menafsirkan sendiri kelanjutan nasib karakter.'}
+                     {project.endingType === 'Bittersweet Ending' && 'Campuran antara kebahagiaan dan kesedihan, seringkali lebih realistis.'}
+                     {project.endingType === 'Twist Ending' && 'Akhir tak terduga yang memutarbalikkan pemahaman pembaca.'}
+                     {project.endingType === 'Full Circle Ending' && 'Cerita berakhir di titik yang sama dengan permulaannya, namun karakter telah berubah.'}
+                   </p>
+                   <div className="mt-4 pt-3 border-t border-gray-800/50">
+                       <ul className="text-[11px] text-gray-500 list-disc list-inside space-y-1">
+                           <li><span className="text-gray-400">Konflik:</span> Selesaikan konflik sejak awal.</li>
+                           <li><span className="text-gray-400">Logis:</span> Hindari penyelesaian instan tak masuk akal.</li>
+                           <li><span className="text-gray-400">Emosi:</span> Sentuh emosi sedih, lega, atau inspiratif.</li>
+                       </ul>
+                   </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-4">
+                 <button onClick={generateBlueprint} disabled={isGenerating !== false} className="flex items-center gap-2 px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium transition-colors shadow-lg shadow-indigo-900/20 disabled:opacity-50">
+                    {isGenerating === 'blueprint' ? <Icons.Loader /> : <Icons.Sparkles />} Hasilkan Blueprint Cerita
+                 </button>
+              </div>
+            </div>
+          )}
+
+          {/* TAB: BLUEPRINT */}
+          {activeTab === 'blueprint' && (
+            <div className="space-y-6 animate-fade-in-up">
+              {!project.sinopsisCerita ? (
+                <div className="text-center p-12 bg-gray-900/50 rounded-xl border border-gray-800 border-dashed">
+                  <Icons.Book />
+                  <p className="text-gray-400 mt-4">Blueprint belum dibuat. Masuk ke tab Pengaturan dan hasilkan blueprint.</p>
+                </div>
+              ) : (
+                <>
+                  <div className="bg-gray-900 p-6 rounded-xl border border-gray-800 relative group">
+                    <h3 className="text-lg font-bold text-white mb-4 border-b border-gray-800 pb-2">Sinopsis</h3>
+                    <p className="text-gray-300 leading-relaxed whitespace-pre-wrap">{project.sinopsisCerita}</p>
+                  </div>
+                  
+                  <div className="bg-gray-900 p-6 rounded-xl border border-gray-800">
+                    <h3 className="text-lg font-bold text-white mb-4 border-b border-gray-800 pb-2">Struktur Alur Cerita</h3>
+                    <div className="space-y-6 mt-4">
+                      {Object.entries({
+                        opening: "Pembukaan (Opening)",
+                        risingConflict: "Peningkatan Konflik",
+                        climax: "Klimaks",
+                        resolution: "Resolusi"
+                      }).map(([key, label], idx) => (
+                         <div key={key} className="flex gap-4">
+                           <div className="flex flex-col items-center">
+                             <div className="w-8 h-8 rounded-full bg-indigo-900/50 border border-indigo-500/50 flex items-center justify-center text-indigo-400 font-bold text-sm shrink-0">{idx + 1}</div>
+                             {idx < 3 && <div className="w-px h-full bg-gray-800 mt-2"></div>}
+                           </div>
+                           <div className="pb-6">
+                             <h4 className="font-semibold text-gray-200 mb-1">{label}</h4>
+                             <p className="text-gray-400 text-sm leading-relaxed">{project.alurCerita?.[key] || '-'}</p>
+                           </div>
+                         </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end pt-4">
+                     <button onClick={() => setActiveTab('chapters')} className="flex items-center gap-2 px-6 py-3 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-medium transition-colors border border-gray-700">
+                        Lanjut ke Penulisan Bab &rarr;
+                     </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB: CHAPTERS */}
+          {activeTab === 'chapters' && (
+            <div className="space-y-8 animate-fade-in-up">
+              {!project.sinopsisCerita ? (
+                 <div className="text-center p-12 bg-gray-900/50 rounded-xl border border-gray-800 border-dashed">
+                  <p className="text-gray-400">Blueprint belum dibuat. Anda membutuhkan blueprint untuk mulai menulis bab.</p>
+                </div>
+              ) : (
+                <>
+                  {/* Progress */}
+                  <div className="flex items-center justify-between mb-2">
+                    <h3 className="font-medium text-gray-300">Progress Penulisan</h3>
+                    <span className="text-sm font-bold text-indigo-400">{project.chapters.length} / {project.chapterCount} Bab</span>
+                  </div>
+                  <div className="w-full bg-gray-800 rounded-full h-2 mb-8">
+                    <div className="bg-indigo-500 h-2 rounded-full transition-all duration-500" style={{ width: `${(project.chapters.length / project.chapterCount) * 100}%` }}></div>
+                  </div>
+
+                  {/* List of Chapters */}
+                  <div className="space-y-6">
+                    {project.chapters.map((chap, idx) => (
+                      <div key={chap.id} className="bg-gray-900 rounded-xl border border-gray-800 overflow-hidden">
+                        <div className="bg-gray-800/50 px-6 py-4 border-b border-gray-800 flex justify-between items-center">
+                          <h4 className="font-bold text-white">Bab {idx + 1}</h4>
+                        </div>
+                        <div className="p-6 prose prose-invert prose-p:leading-relaxed prose-p:text-gray-300 max-w-none font-serif text-lg">
+                           {chap.content.split('\n').map((p, i) => <p key={i}>{p}</p>)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Generate Button Area */}
+                  {project.chapters.length < project.chapterCount && (
+                    <div className="flex flex-col items-center justify-center p-8 border border-dashed border-gray-700 rounded-xl bg-gray-900/30">
+                      <p className="text-gray-400 mb-4 text-center">AI siap menulis Bab {project.chapters.length + 1}.</p>
+                      <button 
+                        onClick={generateNextChapter} 
+                        disabled={isGenerating !== false} 
+                        className="flex items-center gap-2 px-8 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-full font-medium transition-all shadow-lg shadow-indigo-900/20 disabled:opacity-50 hover:scale-105 active:scale-95"
+                      >
+                         {isGenerating === 'chapter' ? <Icons.Loader /> : <Icons.Sparkles />} Tulis Bab {project.chapters.length + 1}
+                      </button>
+                    </div>
+                  )}
+
+                  {project.chapters.length === project.chapterCount && (
+                    <div className="text-center p-8 bg-green-900/20 border border-green-500/20 rounded-xl">
+                      <h3 className="text-green-400 font-bold text-xl mb-2">🎉 Cerita Selesai!</h3>
+                      <p className="text-green-300/70">Semua bab telah berhasil dibuat.</p>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB: ASSETS & SEO */}
+          {activeTab === 'assets' && (
+            <div className="space-y-8 animate-fade-in-up">
+              {!project.sinopsisCerita ? (
+                 <div className="text-center p-12 bg-gray-900/50 rounded-xl border border-gray-800 border-dashed">
+                  <p className="text-gray-400">Blueprint belum dibuat.</p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                  {/* Visual Poster */}
+                  <div className="bg-gray-900 p-6 rounded-xl border border-gray-800 flex flex-col">
+                    <h3 className="text-lg font-bold text-white mb-4 flex items-center gap-2"><Icons.Image /> Poster Cerita (Imagen)</h3>
+                    
+                    <div className="flex-1 flex flex-col items-center justify-center bg-black/50 rounded-lg border border-gray-800 overflow-hidden relative min-h-[400px]">
+                      {project.posterImageUrl ? (
+                        <img src={project.posterImageUrl} alt="Poster" className="w-full h-full object-cover" />
+                      ) : (
+                        <div className="text-gray-500 text-center p-6">
+                           <Icons.Image className="w-12 h-12 mx-auto mb-2 opacity-50" />
+                           <p>Belum ada poster.</p>
+                        </div>
+                      )}
+                      
+                      {isGenerating === 'poster' && (
+                        <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-indigo-400 backdrop-blur-sm">
+                          <Icons.Loader />
+                          <span className="mt-4 text-sm font-medium">Melukis Masterpiece...</span>
+                        </div>
+                      )}
+                    </div>
+                    
+                    <button 
+                      onClick={generatePoster} 
+                      disabled={isGenerating !== false}
+                      className="mt-4 w-full flex items-center justify-center gap-2 py-3 bg-gray-800 hover:bg-gray-700 text-white rounded-lg transition-colors border border-gray-700"
+                    >
+                      <Icons.Refresh /> {project.posterImageUrl ? 'Buat Ulang Poster' : 'Buat Poster dengan AI'}
+                    </button>
+                  </div>
+
+                  {/* YouTube SEO */}
+                  <div className="bg-[#1a202c] p-6 rounded-xl border border-gray-800 flex flex-col">
+                    <h3 className="text-lg font-bold text-teal-400 mb-6 flex items-center gap-2"><Icons.Youtube /> YouTube SEO</h3>
+                    
+                    <div className="flex-1 space-y-6">
+                      {project.youtubeSEO ? (
+                        <div className="space-y-6 text-sm">
+                          {/* Variasi Judul */}
+                          <div>
+                            <h4 className="text-teal-400 font-bold uppercase tracking-wider mb-2 text-xs">Variasi Judul Video</h4>
+                            <ul className="list-disc list-inside text-gray-200 space-y-1 ml-1">
+                              {project.youtubeSEO.judulVariasi?.map((judul, i) => (
+                                <li key={i}>{judul}</li>
+                              ))}
+                            </ul>
+                          </div>
+
+                          {/* Hook Deskripsi */}
+                          <div>
+                            <div className="flex items-center justify-between mb-2">
+                              <h4 className="text-teal-400 font-bold uppercase tracking-wider text-xs">Hook Deskripsi</h4>
+                              <button onClick={() => handleCopyText(project.youtubeSEO.hookDeskripsi)} className="text-gray-400 hover:text-white p-1.5 bg-gray-800 rounded-md border border-gray-700 hover:bg-gray-600 transition" title="Salin">
+                                <Icons.Copy />
+                              </button>
+                            </div>
+                            <div className="bg-[#1e2532] p-4 rounded-lg border border-gray-700/50">
+                               <p className="italic text-gray-200 text-[15px] leading-relaxed">"{project.youtubeSEO.hookDeskripsi}"</p>
+                            </div>
+                          </div>
+
+                          {/* Deskripsi Lengkap */}
+                          <div>
+                            <div className="flex items-center justify-between mb-2">
+                              <h4 className="text-teal-400 font-bold uppercase tracking-wider text-xs">Deskripsi Lengkap</h4>
+                              <button onClick={() => handleCopyText(project.youtubeSEO.deskripsiLengkap)} className="text-gray-400 hover:text-white p-1.5 bg-gray-800 rounded-md border border-gray-700 hover:bg-gray-600 transition" title="Salin">
+                                <Icons.Copy />
+                              </button>
+                            </div>
+                            <div className="bg-[#1e2532] p-4 rounded-lg border border-gray-700/50 text-gray-300 whitespace-pre-wrap h-40 overflow-y-auto custom-scrollbar leading-relaxed text-[14px]">
+                              {project.youtubeSEO.deskripsiLengkap}
+                            </div>
+                          </div>
+
+                          {/* Tags & Keywords */}
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                            <div>
+                               <div className="flex items-center justify-between mb-2">
+                                <h4 className="text-teal-400 font-bold uppercase tracking-wider text-xs">Tags / Hashtags</h4>
+                                <button onClick={() => handleCopyText(project.youtubeSEO.tags)} className="text-gray-400 hover:text-white p-1.5 bg-gray-800 rounded-md border border-gray-700 hover:bg-gray-600 transition" title="Salin">
+                                  <Icons.Copy />
+                                </button>
+                              </div>
+                              <p className="text-gray-300 text-[13px] leading-relaxed bg-[#1e2532] border border-gray-700/50 p-3 rounded-lg">{project.youtubeSEO.tags}</p>
+                            </div>
+                            <div>
+                               <div className="flex items-center justify-between mb-2">
+                                <h4 className="text-teal-400 font-bold uppercase tracking-wider text-xs">Keywords</h4>
+                                <button onClick={() => handleCopyText(project.youtubeSEO.keywords)} className="text-gray-400 hover:text-white p-1.5 bg-gray-800 rounded-md border border-gray-700 hover:bg-gray-600 transition" title="Salin">
+                                  <Icons.Copy />
+                                </button>
+                              </div>
+                              <p className="text-gray-300 text-[13px] leading-relaxed bg-[#1e2532] border border-gray-700/50 p-3 rounded-lg">{project.youtubeSEO.keywords}</p>
+                            </div>
+                          </div>
+
+                          {/* Saran Thumbnail */}
+                          <div>
+                            <h4 className="text-teal-400 font-bold uppercase tracking-wider mb-2 text-xs">Saran Teks Thumbnail</h4>
+                            <ul className="list-disc list-inside text-gray-200 space-y-1 ml-1">
+                              {project.youtubeSEO.saranThumbnail?.map((teks, i) => (
+                                <li key={i}>{teks}</li>
+                              ))}
+                            </ul>
+                          </div>
+
+                          {/* Pinned Comment */}
+                          <div>
+                             <div className="flex items-center justify-between mb-2">
+                              <h4 className="text-teal-400 font-bold uppercase tracking-wider text-xs">Saran Pinned Comment</h4>
+                              <button onClick={() => handleCopyText(project.youtubeSEO.saranPinnedComment)} className="text-gray-400 hover:text-white p-1.5 bg-gray-800 rounded-md border border-gray-700 hover:bg-gray-600 transition" title="Salin">
+                                <Icons.Copy />
+                              </button>
+                            </div>
+                            <div className="bg-[#1e2532] p-4 rounded-lg border border-gray-700/50">
+                              <p className="italic text-gray-200 text-[14px] leading-relaxed">{project.youtubeSEO.saranPinnedComment}</p>
+                            </div>
+                          </div>
+
+                        </div>
+                      ) : (
+                         <div className="flex-1 flex items-center justify-center text-gray-500 border border-dashed border-gray-800 rounded-lg min-h-[300px]">
+                           Belum ada data SEO.
+                         </div>
+                      )}
+                    </div>
+
+                    <button 
+                      onClick={generateSEO} 
+                      disabled={isGenerating !== false}
+                      className="mt-6 w-full flex items-center justify-center gap-2 py-3 bg-[#6366f1] hover:bg-[#4f46e5] text-white font-semibold rounded-lg transition-colors shadow-lg"
+                    >
+                      <Icons.Refresh /> Buat Ulang Konten SEO
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+        </div>
+      </div>
+
+      <style dangerouslySetInnerHTML={{__html: `
+        @keyframes fadeInUp {
+          from { opacity: 0; transform: translateY(10px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        .animate-fade-in-up {
+          animation: fadeInUp 0.4s ease-out forwards;
+        }
+        .hide-scrollbar::-webkit-scrollbar { display: none; }
+        .hide-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+        
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background-color: #374151; border-radius: 20px; }
+      `}} />
+    </div>
+  );
+}
